@@ -101,8 +101,242 @@ make readme    # regenerate the terraform-docs block below
 ```
 
 <!-- BEGIN_TF_DOCS -->
-<!-- terraform-docs regenerates this block via `make readme` / CI. Inputs and
-     outputs are documented in variables.tf and outputs.tf. -->
+
+
+## Usage
+
+### Basic
+
+```hcl
+# ---------------------------------------------------------------------------
+# Provider block — CI-friendly skip flags + non-AWS-shaped placeholder creds.
+# ---------------------------------------------------------------------------
+provider "aws" {
+  region                      = "ap-south-1"
+  access_key                  = "not-a-real-aws-key"
+  secret_key                  = "not-a-real-aws-secret"
+  skip_credentials_validation = true
+  skip_metadata_api_check     = true
+  skip_requesting_account_id  = true
+}
+
+# Uses local path during development.
+# Change to Registry source after first release:
+#   source  = "devotica-labs/cloudwatch/aws"
+#   version = "~> 0.1"
+
+module "cloudwatch" {
+  source = "../.."
+
+  # Names compose to: dvtca-sandbox-api-*
+  namespace = "dvtca"
+  stage     = "sandbox"
+  name      = "api"
+
+  # One KMS-encrypted log group at the 90-day retention default.
+  kms_key_arn = "arn:aws:kms:ap-south-1:111122223333:key/00000000-0000-0000-0000-000000000000"
+
+  log_groups = {
+    app = {}
+  }
+
+  # One alarm: EC2 CPU over 80% for two 5-minute periods → notify an SNS topic.
+  metric_alarms = {
+    cpu-high = {
+      namespace           = "AWS/EC2"
+      metric_name         = "CPUUtilization"
+      comparison_operator = "GreaterThanThreshold"
+      threshold           = 80
+      period              = 300
+      evaluation_periods  = 2
+      statistic           = "Average"
+      alarm_actions       = ["arn:aws:sns:ap-south-1:111122223333:ops-alerts"]
+    }
+  }
+
+  tags = {
+    Environment = "sandbox"
+    Project     = "terraform-aws-cloudwatch"
+    Owner       = "platform@devotica.com"
+    CostCenter  = "PLATFORM-OSS"
+    ManagedBy   = "Terraform"
+    Repo        = "https://github.com/devotica-labs/terraform-aws-cloudwatch"
+  }
+}
+```
+
+### Complete
+
+```hcl
+# ---------------------------------------------------------------------------
+# Provider block — CI-friendly skip flags + non-AWS-shaped placeholder creds.
+# ---------------------------------------------------------------------------
+provider "aws" {
+  region                      = "ap-south-1"
+  access_key                  = "not-a-real-aws-key"
+  secret_key                  = "not-a-real-aws-secret"
+  skip_credentials_validation = true
+  skip_metadata_api_check     = true
+  skip_requesting_account_id  = true
+}
+
+# A full monitoring baseline for a payments service: several KMS-encrypted log
+# groups with mixed retention, a set of metric alarms wired to an SNS topic, and
+# an operational dashboard.
+module "cloudwatch" {
+  source = "../.."
+
+  namespace = "dvtca"
+  stage     = "prod"
+  name      = "payments"
+
+  # Customer-managed key encrypts every log group at rest.
+  kms_key_arn            = "arn:aws:kms:ap-south-1:111122223333:key/00000000-0000-0000-0000-000000000000"
+  default_retention_days = 90
+
+  # Three log groups; the audit trail overrides retention to seven years.
+  log_groups = {
+    api     = {}
+    worker  = { retention_days = 30 }
+    audit   = { retention_days = 2557 }
+    metrics = { retention_days = 365 }
+  }
+
+  # Several alarms, all notifying the ops SNS topic on breach and recovery.
+  metric_alarms = {
+    api-5xx = {
+      namespace           = "AWS/ApplicationELB"
+      metric_name         = "HTTPCode_Target_5XX_Count"
+      comparison_operator = "GreaterThanThreshold"
+      threshold           = 10
+      period              = 60
+      evaluation_periods  = 3
+      statistic           = "Sum"
+      alarm_actions       = ["arn:aws:sns:ap-south-1:111122223333:ops-alerts"]
+      dimensions          = { LoadBalancer = "app/payments/50dc6c495c0c9188" }
+      treat_missing_data  = "notBreaching"
+    }
+    db-cpu-high = {
+      namespace           = "AWS/RDS"
+      metric_name         = "CPUUtilization"
+      comparison_operator = "GreaterThanThreshold"
+      threshold           = 85
+      period              = 300
+      evaluation_periods  = 3
+      statistic           = "Average"
+      alarm_actions       = ["arn:aws:sns:ap-south-1:111122223333:ops-alerts"]
+      dimensions          = { DBInstanceIdentifier = "payments-prod" }
+    }
+    queue-depth = {
+      namespace           = "AWS/SQS"
+      metric_name         = "ApproximateNumberOfMessagesVisible"
+      comparison_operator = "GreaterThanThreshold"
+      threshold           = 1000
+      period              = 300
+      evaluation_periods  = 2
+      statistic           = "Maximum"
+      alarm_actions       = ["arn:aws:sns:ap-south-1:111122223333:ops-alerts"]
+      dimensions          = { QueueName = "payments-jobs" }
+      treat_missing_data  = "breaching"
+    }
+  }
+
+  # An operational dashboard rendered from a JSON body.
+  dashboard_body = jsonencode({
+    widgets = [
+      {
+        type   = "metric"
+        x      = 0
+        y      = 0
+        width  = 12
+        height = 6
+        properties = {
+          title  = "API 5XX"
+          region = "ap-south-1"
+          metrics = [
+            ["AWS/ApplicationELB", "HTTPCode_Target_5XX_Count", "LoadBalancer", "app/payments/50dc6c495c0c9188"]
+          ]
+          period = 60
+          stat   = "Sum"
+        }
+      },
+      {
+        type   = "metric"
+        x      = 12
+        y      = 0
+        width  = 12
+        height = 6
+        properties = {
+          title  = "RDS CPU"
+          region = "ap-south-1"
+          metrics = [
+            ["AWS/RDS", "CPUUtilization", "DBInstanceIdentifier", "payments-prod"]
+          ]
+          period = 300
+          stat   = "Average"
+        }
+      }
+    ]
+  })
+
+  tags = {
+    Environment = "prod"
+    Project     = "terraform-aws-cloudwatch"
+    Owner       = "platform@devotica.com"
+    CostCenter  = "PLATFORM-OSS"
+    ManagedBy   = "Terraform"
+    Repo        = "https://github.com/devotica-labs/terraform-aws-cloudwatch"
+  }
+}
+```
+
+## Requirements
+
+| Name | Version |
+|------|---------|
+| <a name="requirement_terraform"></a> [terraform](#requirement\_terraform) | >= 1.7.0, < 2.0.0 |
+| <a name="requirement_aws"></a> [aws](#requirement\_aws) | ~> 6.44 |
+## Providers
+
+| Name | Version |
+|------|---------|
+| <a name="provider_aws"></a> [aws](#provider\_aws) | ~> 6.44 |
+## Resources
+
+| Name | Type |
+|------|------|
+| [aws_cloudwatch_dashboard.this](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/cloudwatch_dashboard) | resource |
+| [aws_cloudwatch_log_group.this](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/cloudwatch_log_group) | resource |
+| [aws_cloudwatch_metric_alarm.this](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/cloudwatch_metric_alarm) | resource |
+## Inputs
+
+| Name | Description | Type | Default | Required |
+|------|-------------|------|---------|:--------:|
+| <a name="input_attributes"></a> [attributes](#input\_attributes) | Additional attributes appended to the id (e.g. ["workers"]). | `list(string)` | `[]` | no |
+| <a name="input_dashboard_body"></a> [dashboard\_body](#input\_dashboard\_body) | JSON body of a CloudWatch dashboard. When set (non-null), a dashboard named after the label id is created. Null (default) creates no dashboard. | `string` | `null` | no |
+| <a name="input_default_retention_days"></a> [default\_retention\_days](#input\_default\_retention\_days) | Retention applied to any log group that does not set its own retention\_days. Fintech default is 90 days so logs are retained but not unbounded. Must be a CloudWatch-supported retention value. | `number` | `90` | no |
+| <a name="input_delimiter"></a> [delimiter](#input\_delimiter) | Delimiter joining the id segments. | `string` | `"-"` | no |
+| <a name="input_enabled"></a> [enabled](#input\_enabled) | Set to false to make this module a no-op (create nothing). | `bool` | `true` | no |
+| <a name="input_environment"></a> [environment](#input\_environment) | Environment segment (e.g. a short region code). | `string` | `null` | no |
+| <a name="input_id_length_limit"></a> [id\_length\_limit](#input\_id\_length\_limit) | Truncate the composed id to at most this many characters. 0 means no limit. | `number` | `0` | no |
+| <a name="input_kms_key_arn"></a> [kms\_key\_arn](#input\_kms\_key\_arn) | Customer-managed KMS key ARN used to encrypt every log group. Null (default) leaves log groups on the CloudWatch service-default encryption. Supply a CMK for envelope encryption of log data at rest. | `string` | `null` | no |
+| <a name="input_label_order"></a> [label\_order](#input\_label\_order) | Order of the label segments used to build the id. Allowed keys: namespace, environment, stage, name, attributes. | `list(string)` | <pre>[<br/>  "namespace",<br/>  "environment",<br/>  "stage",<br/>  "name",<br/>  "attributes"<br/>]</pre> | no |
+| <a name="input_label_value_case"></a> [label\_value\_case](#input\_label\_value\_case) | Case applied to the composed id: lower, upper, or none. | `string` | `"lower"` | no |
+| <a name="input_log_groups"></a> [log\_groups](#input\_log\_groups) | Log groups to create, keyed by a short suffix. The full log-group name composes the label id with the key (e.g. "app" → "dvtca-prod-svc-app"). Set retention\_days per group to override default\_retention\_days; omit it to inherit the default. Every group is KMS-encrypted when kms\_key\_arn is set. | <pre>map(object({<br/>    retention_days = optional(number)<br/>  }))</pre> | `{}` | no |
+| <a name="input_metric_alarms"></a> [metric\_alarms](#input\_metric\_alarms) | Metric alarms to create, keyed by a short suffix. alarm\_actions receives the ARNs notified on breach and recovery (e.g. an SNS topic). dimensions scopes the metric (e.g. { InstanceId = "i-abc" }). treat\_missing\_data defaults to "missing". | <pre>map(object({<br/>    namespace           = string<br/>    metric_name         = string<br/>    comparison_operator = string<br/>    threshold           = number<br/>    period              = number<br/>    evaluation_periods  = number<br/>    statistic           = string<br/>    alarm_actions       = optional(list(string), [])<br/>    dimensions          = optional(map(string), {})<br/>    treat_missing_data  = optional(string, "missing")<br/>  }))</pre> | `{}` | no |
+| <a name="input_name"></a> [name](#input\_name) | Solution / base name (e.g. "app"). | `string` | `null` | no |
+| <a name="input_namespace"></a> [namespace](#input\_namespace) | Namespace / org prefix (e.g. "dvtca"). | `string` | `null` | no |
+| <a name="input_regex_replace_chars"></a> [regex\_replace\_chars](#input\_regex\_replace\_chars) | Regex (in /.../ form) of characters stripped from each id segment. | `string` | `"/[^-a-zA-Z0-9]/"` | no |
+| <a name="input_stage"></a> [stage](#input\_stage) | Stage / account segment (e.g. "prod"). | `string` | `null` | no |
+| <a name="input_tags"></a> [tags](#input\_tags) | Additional tags merged onto every taggable resource. | `map(string)` | `{}` | no |
+## Outputs
+
+| Name | Description |
+|------|-------------|
+| <a name="output_alarm_arns"></a> [alarm\_arns](#output\_alarm\_arns) | Map of alarm key → metric-alarm ARN. |
+| <a name="output_dashboard_arn"></a> [dashboard\_arn](#output\_dashboard\_arn) | ARN of the dashboard (null when dashboard\_body is not set). |
+| <a name="output_log_group_arns"></a> [log\_group\_arns](#output\_log\_group\_arns) | Map of log-group key → log group ARN. |
+| <a name="output_log_group_names"></a> [log\_group\_names](#output\_log\_group\_names) | Map of log-group key → composed log group name. |
 <!-- END_TF_DOCS -->
 
 ## License
